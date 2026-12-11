@@ -51,7 +51,7 @@ class Command(BaseCommand):
 
     def _sync_organisation(self, organisation, auth_key):
         incoming = self._fetch_usernames(organisation, auth_key)
-        current = set(organisation.username_list.values_list("username", flat=True))
+        current = set(organisation.username_list.values_list("pk", flat=True))
 
         # An empty list is far more likely an upstream fault than every
         # user losing access, so do not wipe the list.
@@ -60,28 +60,35 @@ class Command(BaseCommand):
                 f"Refusing to empty a list of {len(current)} users"
             )
 
-        to_add = incoming - current
-        to_remove = current - incoming
-
-        # Diff rather than clear and re-add, so a no-op sync inserts no rows
-        # into the join table (T434529).
         with transaction.atomic():
+            # Skip exact matches so the usual sync inserts nothing. What's left
+            # can still hold a name the column's collation equates with a
+            # stored one (case or accents), so let those conflicts go.
+            existing = set(
+                User.objects.filter(username__in=incoming).values_list(
+                    "username", flat=True
+                )
+            )
+            User.objects.bulk_create(
+                [User(username=username) for username in incoming - existing],
+                ignore_conflicts=True,
+            )
+
+            # Resolve names to users through the database, like
+            # linkevents_collect does, then diff on pks rather than
+            # clearing and re-adding, so a no-op sync inserts no rows into
+            # the join table (T434529).
+            wanted = set(
+                User.objects.filter(username__in=incoming).values_list(
+                    "pk", flat=True
+                )
+            )
+            to_add = wanted - current
+            to_remove = current - wanted
             if to_add:
-                existing = set(
-                    User.objects.filter(username__in=to_add).values_list(
-                        "username", flat=True
-                    )
-                )
-                User.objects.bulk_create(
-                    [User(username=username) for username in to_add - existing]
-                )
-                organisation.username_list.add(
-                    *User.objects.filter(username__in=to_add)
-                )
+                organisation.username_list.add(*to_add)
             if to_remove:
-                organisation.username_list.remove(
-                    *User.objects.filter(username__in=to_remove)
-                )
+                organisation.username_list.remove(*to_remove)
             # Useful for health check
             organisation.save()
 

@@ -983,6 +983,31 @@ class UsersUpdateListsTest(TestCase):
         self.assertEqual(User.objects.filter(username="Alice").count(), 1)
         self.assertEqual(self._usernames(self.organisation), {"Alice"})
 
+    # The username column's collation ignores Arabic vowel marks, so these
+    # two spellings are one user to MariaDB and two strings to Python.
+    def test_collation_variant_reuses_existing_user(self, mock_get):
+        stored = UserFactory(username="عثمان")
+        mock_get.return_value = self._response(["عُثمان", "Bob"])
+        with self.assertNoLogs("django", level="ERROR"):
+            self._run()
+
+        self.assertEqual(
+            set(self.organisation.username_list.all()),
+            {stored, User.objects.get(username="Bob")},
+        )
+        ids = set(self.through.objects.values_list("id", flat=True))
+
+        self._run()
+
+        self.assertEqual(set(self.through.objects.values_list("id", flat=True)), ids)
+
+    def test_collation_variants_in_one_response(self, mock_get):
+        mock_get.return_value = self._response(["عثمان", "عُثمان"])
+        with self.assertNoLogs("django", level="ERROR"):
+            self._run()
+
+        self.assertEqual(self.organisation.username_list.count(), 1)
+
     def test_refuses_to_empty_list(self, mock_get):
         mock_get.return_value = self._response(["Alice"])
         self._run()
