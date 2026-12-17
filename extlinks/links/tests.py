@@ -1,6 +1,7 @@
 import json, tempfile, glob, gzip, os
 
 from datetime import datetime, date, timezone
+from io import StringIO
 
 from django.core.management import call_command
 from django.test import TestCase, TransactionTestCase
@@ -1259,6 +1260,110 @@ class FixOnUserListCommandTest(TransactionTestCase):
         self.assertEqual(LinkAggregate.objects.count(), 2)
         self.assertEqual(UserAggregate.objects.count(), 2)
         self.assertEqual(PageProjectAggregate.objects.count(), 2)
+
+
+class ReflagUserListCommandTest(BaseTest):
+    def setUp(self):
+        self.listed_user = UserFactory(username="listed")
+        self.unlisted_user = UserFactory(username="unlisted")
+
+        self.organisation = OrganisationFactory(name="JSTOR")
+        self.organisation.username_list.add(self.listed_user)
+        self.collection = CollectionFactory(organisation=self.organisation)
+        self.url_pattern = URLPatternFactory(
+            url="www.jstor.org", collection=self.collection
+        )
+        self.url_pattern.collections.set([self.collection])
+
+    def event(self, day, username, on_user_list=False, url_pattern=None):
+        return LinkEventFactory(
+            content_object=url_pattern or self.url_pattern,
+            link="www.jstor.org/stable/1",
+            timestamp=datetime(2026, 7, day, 12, tzinfo=timezone.utc),
+            username=username,
+            on_user_list=on_user_list,
+        )
+
+    def reflag(self, *extra):
+        out = StringIO()
+        call_command(
+            "linkevents_reflag_user_list",
+            "--from",
+            "2026-07-17",
+            "--to",
+            "2026-07-20",
+            *extra,
+            stdout=out,
+        )
+        return out.getvalue()
+
+    def assertFlag(self, event, expected):
+        event.refresh_from_db()
+        self.assertEqual(event.on_user_list, expected)
+
+    def test_flips_listed_user_in_window(self):
+        first_day = self.event(17, self.listed_user)
+        last_day = self.event(20, self.listed_user)
+
+        output = self.reflag()
+
+        self.assertFlag(first_day, True)
+        self.assertFlag(last_day, True)
+        self.assertIn("Flipped 2 events", output)
+
+    def test_leaves_unlisted_user_and_days_outside_window(self):
+        unlisted = self.event(18, self.unlisted_user)
+        before = self.event(16, self.listed_user)
+        after = self.event(21, self.listed_user)
+
+        self.reflag()
+
+        self.assertFlag(unlisted, False)
+        self.assertFlag(before, False)
+        self.assertFlag(after, False)
+
+    def test_never_clears_the_flag(self):
+        already_on = self.event(18, self.unlisted_user, on_user_list=True)
+
+        self.reflag()
+
+        self.assertFlag(already_on, True)
+
+    def test_resolves_organisation_from_collection_not_collections(self):
+        other_organisation = OrganisationFactory(name="ProQuest")
+        other_organisation.username_list.add(self.unlisted_user)
+        self.url_pattern.collections.set(
+            [CollectionFactory(organisation=other_organisation)]
+        )
+        listed_on_collections_org_only = self.event(18, self.unlisted_user)
+
+        self.reflag()
+
+        self.assertFlag(listed_on_collections_org_only, False)
+
+    def test_skips_pattern_without_organisation(self):
+        orphan_pattern = URLPatternFactory(url="www.orphan.org")
+        orphan = self.event(18, self.listed_user, url_pattern=orphan_pattern)
+
+        output = self.reflag()
+
+        self.assertFlag(orphan, False)
+        self.assertIn("skipped 1 whose URL pattern has no organisation", output)
+
+    def test_dry_run_writes_nothing_and_reports(self):
+        listed = self.event(18, self.listed_user)
+        other_organisation = OrganisationFactory(name="ProQuest")
+        self.url_pattern.collections.add(
+            CollectionFactory(organisation=other_organisation)
+        )
+
+        output = self.reflag("--dry-run")
+
+        self.assertFlag(listed, False)
+        self.assertIn(f"JSTOR ({self.organisation.pk}): 1", output)
+        self.assertIn("Would flip 1 events", output)
+        self.assertIn("collections span organisations", output)
+        self.assertIn(f"disagree with collection {self.collection.pk}", output)
 
 
 class UploadAllArchivedTestCase(BaseTest):
