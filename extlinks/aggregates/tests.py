@@ -14,6 +14,7 @@ from unittest import mock
 
 from django.contrib.contenttypes.models import ContentType
 from django.core.management import call_command, CommandError
+from django.db import connection
 from django.test import TransactionTestCase
 
 from extlinks.aggregates.management.helpers import (
@@ -41,7 +42,7 @@ from extlinks.organisations.factories import (
 )
 from extlinks.organisations.models import Organisation
 from extlinks.programs.factories import ProgramFactory
-from .management.commands.aggregates_window import MODELS as WINDOW_MODELS
+from .management.commands import aggregates_window as window_command
 from ..links.models import URLPattern, LinkEvent
 
 
@@ -4786,7 +4787,12 @@ class AggregatesWindowCommandTest(BaseTransactionTest):
         self.collection = CollectionFactory(
             name="ACME", organisation=self.organisation
         )
-        for full_date in [date(2026, 6, 30), date(2026, 7, 15), date(2026, 12, 12)]:
+        for full_date in [
+            date(2026, 6, 30),
+            date(2026, 7, 15),
+            date(2026, 9, 30),
+            date(2026, 12, 12),
+        ]:
             for factory in [
                 LinkAggregateFactory,
                 UserAggregateFactory,
@@ -4801,6 +4807,12 @@ class AggregatesWindowCommandTest(BaseTransactionTest):
                 )
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir)
+        # Purge is always caught up, so loads never wait.
+        purge = mock.patch.object(
+            window_command.Command, "purge_position", return_value=(1, 1)
+        )
+        purge.start()
+        self.addCleanup(purge.stop)
 
     def export(self, start="2026-07-01"):
         call_command(
@@ -4808,18 +4820,35 @@ class AggregatesWindowCommandTest(BaseTransactionTest):
             "export",
             f"--from={start}",
             "--to=2026-12-11",
-            f"-o={self.dir}",
+            f"--dir={self.dir}",
             stdout=StringIO(),
         )
         return sorted(glob.glob(os.path.join(self.dir, "*.jsonl.gz")))
 
-    def load(self, fixtures):
+    def fixture(self, model, first):
+        return os.path.join(
+            self.dir,
+            f"{model._meta.db_table}_{first:%Y%m%d}_"
+            f"{first + relativedelta(months=1, days=-1):%Y%m%d}.jsonl.gz",
+        )
+
+    def read_rows(self, path):
+        with gzip.open(path, "rt", encoding="utf-8") as fixture:
+            return [json.loads(line) for line in fixture]
+
+    def edit_first_row(self, path, field, value):
+        row = self.read_rows(path)[0]
+        row["fields"][field] = value
+        with gzip.open(path, "wt", encoding="utf-8") as fixture:
+            fixture.write(json.dumps(row) + "\n")
+
+    def load(self):
         call_command(
             "aggregates_window",
             "load",
-            *fixtures,
             "--from=2026-07-01",
             "--to=2026-12-11",
+            f"--dir={self.dir}",
             stdout=StringIO(),
         )
 
@@ -4830,102 +4859,139 @@ class AggregatesWindowCommandTest(BaseTransactionTest):
                     "pk", "full_date", "total_links_added", "total_links_removed"
                 )
             )
-            for model in WINDOW_MODELS
+            for model in window_command.MODELS
         }
 
-    def test_export_nulls_pks_and_keeps_to_range(self):
+    def test_export_writes_a_fixture_per_table_per_month(self):
         fixtures = self.export()
 
-        self.assertEqual(3, len(fixtures))
-        for path in fixtures:
-            with gzip.open(path, "rt", encoding="utf-8") as fixture:
-                rows = [json.loads(line) for line in fixture]
-            self.assertEqual(1, len(rows))
-            self.assertIsNone(rows[0]["pk"])
-            self.assertEqual("2026-07-15", rows[0]["fields"]["full_date"])
+        # Six months, July through the partial December, for three tables.
+        self.assertEqual(18, len(fixtures))
+        december = "aggregates_linkaggregate_20261201_20261211.jsonl.gz"
+        self.assertIn(os.path.join(self.dir, december), fixtures)
+        july = self.read_rows(self.fixture(LinkAggregate, date(2026, 7, 1)))
+        self.assertEqual(1, len(july))
+        self.assertIsNone(july[0]["pk"])
+        self.assertEqual("2026-07-15", july[0]["fields"]["full_date"])
+        self.assertEqual(
+            [], self.read_rows(self.fixture(LinkAggregate, date(2026, 8, 1)))
+        )
 
     def test_load_replaces_range_only(self):
-        fixtures = self.export()
-        outside = LinkAggregate.objects.exclude(full_date=date(2026, 7, 15))
+        self.export()
+        inside = list(
+            LinkAggregate.objects.filter(
+                full_date__in=[date(2026, 7, 15), date(2026, 9, 30)]
+            )
+        )
+        outside = LinkAggregate.objects.filter(
+            full_date__in=[date(2026, 6, 30), date(2026, 12, 12)]
+        )
         outside_before = sorted(outside.values_list("pk", "total_links_added"))
-        inside = LinkAggregate.objects.get(full_date=date(2026, 7, 15))
-        inside.total_links_added = 999
-        inside.save()
+        LinkAggregate.objects.filter(pk__in=[a.pk for a in inside]).update(
+            total_links_added=999
+        )
         LinkAggregateFactory(
             organisation=self.organisation,
             collection=self.collection,
-            full_date=date(2026, 7, 20),
+            full_date=date(2026, 8, 20),
             total_links_added=7,
             total_links_removed=0,
         )
 
-        self.load(fixtures)
+        self.load()
 
-        loaded = LinkAggregate.objects.get(
+        loaded = LinkAggregate.objects.filter(
             full_date__gte=date(2026, 7, 1), full_date__lte=date(2026, 12, 11)
         )
-        self.assertNotEqual(inside.pk, loaded.pk)
         self.assertEqual(
-            (5, 1), (loaded.total_links_added, loaded.total_links_removed)
+            [(date(2026, 7, 15), 5, 1), (date(2026, 9, 30), 5, 1)],
+            sorted(
+                loaded.values_list(
+                    "full_date", "total_links_added", "total_links_removed"
+                )
+            ),
         )
+        self.assertFalse(loaded.filter(pk__in=[a.pk for a in inside]).exists())
         self.assertEqual(
             outside_before, sorted(outside.values_list("pk", "total_links_added"))
         )
         for model in [UserAggregate, PageProjectAggregate]:
-            self.assertEqual(3, model.objects.count())
+            self.assertEqual(4, model.objects.count())
 
-    def edit_first_row(self, path, field, value):
-        with gzip.open(path, "rt", encoding="utf-8") as fixture:
-            row = json.loads(fixture.readline())
-        row["fields"][field] = value
-        with gzip.open(path, "wt", encoding="utf-8") as fixture:
-            fixture.write(json.dumps(row) + "\n")
+    def test_load_skips_other_files_in_dir(self):
+        self.export()
+        for name in ["20261222.sql.gz", "links_linkevent_20260701_0.json.gz"]:
+            with open(os.path.join(self.dir, name), "w") as other:
+                other.write("not a fixture")
+        window = LinkAggregate.objects.filter(
+            full_date__gte=date(2026, 7, 1), full_date__lte=date(2026, 12, 11)
+        )
+        window.update(total_links_added=999)
 
-    def test_load_refuses_fixture_for_another_range(self):
-        fixtures = self.export(start="2026-08-01")
+        self.load()
+
+        self.assertEqual(
+            [5, 5], list(window.values_list("total_links_added", flat=True))
+        )
+
+    def test_load_refuses_fixtures_from_another_range(self):
+        self.export()
+        stray = self.fixture(LinkAggregate, date(2027, 1, 1))
+        shutil.copy(self.fixture(LinkAggregate, date(2026, 7, 1)), stray)
         before = self.snapshot()
 
-        with self.assertRaisesRegex(CommandError, "not --from/--to"):
-            self.load(fixtures)
+        with self.assertRaisesRegex(CommandError, "not a month of"):
+            self.load()
 
         self.assertEqual(before, self.snapshot())
 
-    def test_load_refuses_row_outside_range(self):
-        fixtures = self.export()
-        self.edit_first_row(fixtures[0], "full_date", "2026-06-30")
+    def test_load_refuses_fixture_off_the_month(self):
+        self.export(start="2026-07-02")
+        before = self.snapshot()
+
+        with self.assertRaisesRegex(CommandError, "not a month of"):
+            self.load()
+
+        self.assertEqual(before, self.snapshot())
+
+    def test_load_needs_every_month_of_every_table(self):
+        self.export()
+        os.remove(self.fixture(UserAggregate, date(2026, 8, 1)))
+
+        with self.assertRaisesRegex(
+            CommandError, "No fixture for aggregates.UserAggregate 2026-08-01"
+        ):
+            self.load()
+
+    def test_load_refuses_row_outside_its_month(self):
+        self.export()
+        self.edit_first_row(
+            self.fixture(LinkAggregate, date(2026, 7, 1)), "full_date", "2026-08-15"
+        )
         before = self.snapshot()
 
         with self.assertRaisesRegex(CommandError, "outside the range"):
-            self.load(fixtures)
+            self.load()
 
         self.assertEqual(before, self.snapshot())
 
     def test_load_refuses_unknown_collection(self):
-        fixtures = self.export()
-        self.edit_first_row(fixtures[0], "collection", self.collection.pk + 1000)
+        self.export()
+        self.edit_first_row(
+            self.fixture(LinkAggregate, date(2026, 7, 1)),
+            "collection",
+            self.collection.pk + 1000,
+        )
         before = self.snapshot()
 
         with self.assertRaisesRegex(CommandError, "no collection"):
-            self.load(fixtures)
+            self.load()
 
         self.assertEqual(before, self.snapshot())
 
-    def test_load_accepts_empty_table(self):
-        PageProjectAggregate.objects.filter(full_date=date(2026, 7, 15)).delete()
-        fixtures = self.export()
-
-        self.load(fixtures)
-
-        self.assertEqual(2, PageProjectAggregate.objects.count())
-
-    def test_load_needs_every_table(self):
-        fixtures = self.export()
-
-        with self.assertRaisesRegex(CommandError, "No fixture for"):
-            self.load(fixtures[:2])
-
     def test_load_refills_top_totals(self):
-        fixtures = self.export()
+        self.export()
         june = ProgramTopOrganisationsTotal.objects.create(
             program=self.program,
             organisation=self.organisation,
@@ -4942,7 +5008,7 @@ class AggregatesWindowCommandTest(BaseTransactionTest):
             total_links_removed=0,
         )
 
-        self.load(fixtures)
+        self.load()
 
         self.assertTrue(
             ProgramTopOrganisationsTotal.objects.filter(pk=june.pk).exists()
@@ -4950,3 +5016,43 @@ class AggregatesWindowCommandTest(BaseTransactionTest):
         july = ProgramTopOrganisationsTotal.objects.get(full_date=date(2026, 7, 31))
         self.assertEqual(self.organisation, july.organisation)
         self.assertEqual(5, july.total_links_added)
+
+    def test_load_keeps_earlier_months_after_a_failure(self):
+        self.export()
+        july = LinkAggregate.objects.get(full_date=date(2026, 7, 15))
+        september = LinkAggregate.objects.get(full_date=date(2026, 9, 30))
+        swap = window_command.Command.swap
+
+        def fail_in_september(command, model, first, *args):
+            if first == date(2026, 9, 1):
+                raise CommandError("September broke")
+            swap(command, model, first, *args)
+
+        with mock.patch.object(
+            window_command.Command, "swap", autospec=True, side_effect=fail_in_september
+        ):
+            with self.assertRaisesRegex(CommandError, "September broke"):
+                self.load()
+
+        self.assertFalse(LinkAggregate.objects.filter(pk=july.pk).exists())
+        self.assertTrue(LinkAggregate.objects.filter(pk=september.pk).exists())
+
+    @mock.patch.object(window_command.time, "sleep")
+    def test_wait_for_purge_waits_past_the_month(self, sleep):
+        command = window_command.Command(stdout=StringIO())
+        positions = [(5, 10), (8, 12), (10, 12)]
+
+        with mock.patch.object(command, "purge_position", side_effect=positions):
+            command.wait_for_purge()
+
+        self.assertEqual(1, sleep.call_count)
+
+
+class AggregatesWindowPurgeTest(TransactionTestCase):
+    def test_purge_position_reads_innodb_status(self):
+        if connection.vendor != "mysql":
+            self.skipTest("InnoDB only")
+
+        purged, counter = window_command.Command().purge_position()
+
+        self.assertLessEqual(purged, counter)
