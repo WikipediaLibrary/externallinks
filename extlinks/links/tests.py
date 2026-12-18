@@ -905,6 +905,43 @@ class LinkEventsArchiveCommandTest(TransactionTestCase):
             for file in glob.glob(pattern):
                 os.remove(file)
 
+    @mock.patch.dict(
+        os.environ,
+        {
+            "OPENSTACK_AUTH_URL": "fakeurl",
+            "SWIFT_APPLICATION_CREDENTIAL_ID": "fakecredid",
+            "SWIFT_APPLICATION_CREDENTIAL_SECRET": "fakecredsecret",
+        },
+    )
+    @mock.patch("swiftclient.Connection")
+    def test_upload_overwrite(self, mock_swift_connection):
+        """
+        Test that --overwrite replaces an archive already in Swift, and that
+        it is skipped without the flag.
+        """
+        mock_conn = mock_swift_connection.return_value
+        mock_conn.get_account.return_value = (
+            {},
+            [{"name": "linkevents-backup-202101"}],
+        )
+        # head_object returning normally means the object already exists.
+        mock_conn.head_object.return_value = {}
+
+        archive_path = os.path.join(
+            tempfile.gettempdir(), "links_linkevent_20210116_overwrite.json.gz"
+        )
+        with gzip.open(archive_path, "wt", encoding="utf-8") as f:
+            json.dump([], f)
+
+        try:
+            call_command("linkevents_archive", "upload", archive_path)
+            mock_conn.put_object.assert_not_called()
+
+            call_command("linkevents_archive", "upload", archive_path, "--overwrite")
+            mock_conn.put_object.assert_called_once()
+        finally:
+            os.remove(archive_path)
+
     @mock.patch("swiftclient.Connection")
     def test_upload_skip_non_existent_file(self, mock_swift_connection):
         """
