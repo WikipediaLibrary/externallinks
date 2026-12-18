@@ -21,6 +21,9 @@ services:
       - type: bind
         source: ${HOST_BACKUP_DIR}
         target: /app/backup
+      - type: bind
+        source: ./db.cnf
+        target: /etc/mysql/conf.d/db.cnf
     deploy:
       resources:
         reservations:
