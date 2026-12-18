@@ -8,6 +8,7 @@ import json
 import swiftclient
 
 from datetime import datetime, date, timedelta, timezone
+from io import StringIO
 from dateutil.relativedelta import relativedelta
 from unittest import mock
 
@@ -26,7 +27,12 @@ from .factories import (
     UserAggregateFactory,
     PageProjectAggregateFactory,
 )
-from .models import LinkAggregate, UserAggregate, PageProjectAggregate
+from .models import (
+    LinkAggregate,
+    UserAggregate,
+    PageProjectAggregate,
+    ProgramTopOrganisationsTotal,
+)
 from extlinks.links.factories import LinkEventFactory, URLPatternFactory
 from extlinks.organisations.factories import (
     CollectionFactory,
@@ -34,6 +40,8 @@ from extlinks.organisations.factories import (
     UserFactory,
 )
 from extlinks.organisations.models import Organisation
+from extlinks.programs.factories import ProgramFactory
+from .management.commands.aggregates_window import MODELS as WINDOW_MODELS
 from ..links.models import URLPattern, LinkEvent
 
 
@@ -4768,3 +4776,177 @@ class FixAggregatesForOrganisationAndMonthCommandTest(BaseTransactionTest):
         finally:
             for file in glob.glob(archive_path):
                 os.remove(file)
+
+
+class AggregatesWindowCommandTest(BaseTransactionTest):
+    def setUp(self):
+        self.program = ProgramFactory()
+        self.organisation = OrganisationFactory(name="ACME Org")
+        self.organisation.program.add(self.program)
+        self.collection = CollectionFactory(
+            name="ACME", organisation=self.organisation
+        )
+        for full_date in [date(2026, 6, 30), date(2026, 7, 15), date(2026, 12, 12)]:
+            for factory in [
+                LinkAggregateFactory,
+                UserAggregateFactory,
+                PageProjectAggregateFactory,
+            ]:
+                factory(
+                    organisation=self.organisation,
+                    collection=self.collection,
+                    full_date=full_date,
+                    total_links_added=5,
+                    total_links_removed=1,
+                )
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+
+    def export(self, start="2026-07-01"):
+        call_command(
+            "aggregates_window",
+            "export",
+            f"--from={start}",
+            "--to=2026-12-11",
+            f"-o={self.dir}",
+            stdout=StringIO(),
+        )
+        return sorted(glob.glob(os.path.join(self.dir, "*.jsonl.gz")))
+
+    def load(self, fixtures):
+        call_command(
+            "aggregates_window",
+            "load",
+            *fixtures,
+            "--from=2026-07-01",
+            "--to=2026-12-11",
+            stdout=StringIO(),
+        )
+
+    def snapshot(self):
+        return {
+            model: sorted(
+                model.objects.values_list(
+                    "pk", "full_date", "total_links_added", "total_links_removed"
+                )
+            )
+            for model in WINDOW_MODELS
+        }
+
+    def test_export_nulls_pks_and_keeps_to_range(self):
+        fixtures = self.export()
+
+        self.assertEqual(3, len(fixtures))
+        for path in fixtures:
+            with gzip.open(path, "rt", encoding="utf-8") as fixture:
+                rows = [json.loads(line) for line in fixture]
+            self.assertEqual(1, len(rows))
+            self.assertIsNone(rows[0]["pk"])
+            self.assertEqual("2026-07-15", rows[0]["fields"]["full_date"])
+
+    def test_load_replaces_range_only(self):
+        fixtures = self.export()
+        outside = LinkAggregate.objects.exclude(full_date=date(2026, 7, 15))
+        outside_before = sorted(outside.values_list("pk", "total_links_added"))
+        inside = LinkAggregate.objects.get(full_date=date(2026, 7, 15))
+        inside.total_links_added = 999
+        inside.save()
+        LinkAggregateFactory(
+            organisation=self.organisation,
+            collection=self.collection,
+            full_date=date(2026, 7, 20),
+            total_links_added=7,
+            total_links_removed=0,
+        )
+
+        self.load(fixtures)
+
+        loaded = LinkAggregate.objects.get(
+            full_date__gte=date(2026, 7, 1), full_date__lte=date(2026, 12, 11)
+        )
+        self.assertNotEqual(inside.pk, loaded.pk)
+        self.assertEqual(
+            (5, 1), (loaded.total_links_added, loaded.total_links_removed)
+        )
+        self.assertEqual(
+            outside_before, sorted(outside.values_list("pk", "total_links_added"))
+        )
+        for model in [UserAggregate, PageProjectAggregate]:
+            self.assertEqual(3, model.objects.count())
+
+    def edit_first_row(self, path, field, value):
+        with gzip.open(path, "rt", encoding="utf-8") as fixture:
+            row = json.loads(fixture.readline())
+        row["fields"][field] = value
+        with gzip.open(path, "wt", encoding="utf-8") as fixture:
+            fixture.write(json.dumps(row) + "\n")
+
+    def test_load_refuses_fixture_for_another_range(self):
+        fixtures = self.export(start="2026-08-01")
+        before = self.snapshot()
+
+        with self.assertRaisesRegex(CommandError, "not --from/--to"):
+            self.load(fixtures)
+
+        self.assertEqual(before, self.snapshot())
+
+    def test_load_refuses_row_outside_range(self):
+        fixtures = self.export()
+        self.edit_first_row(fixtures[0], "full_date", "2026-06-30")
+        before = self.snapshot()
+
+        with self.assertRaisesRegex(CommandError, "outside the range"):
+            self.load(fixtures)
+
+        self.assertEqual(before, self.snapshot())
+
+    def test_load_refuses_unknown_collection(self):
+        fixtures = self.export()
+        self.edit_first_row(fixtures[0], "collection", self.collection.pk + 1000)
+        before = self.snapshot()
+
+        with self.assertRaisesRegex(CommandError, "no collection"):
+            self.load(fixtures)
+
+        self.assertEqual(before, self.snapshot())
+
+    def test_load_accepts_empty_table(self):
+        PageProjectAggregate.objects.filter(full_date=date(2026, 7, 15)).delete()
+        fixtures = self.export()
+
+        self.load(fixtures)
+
+        self.assertEqual(2, PageProjectAggregate.objects.count())
+
+    def test_load_needs_every_table(self):
+        fixtures = self.export()
+
+        with self.assertRaisesRegex(CommandError, "No fixture for"):
+            self.load(fixtures[:2])
+
+    def test_load_refills_top_totals(self):
+        fixtures = self.export()
+        june = ProgramTopOrganisationsTotal.objects.create(
+            program=self.program,
+            organisation=self.organisation,
+            full_date=date(2026, 6, 30),
+            total_links_added=1,
+            total_links_removed=0,
+        )
+        gone = OrganisationFactory(name="Gone Org")
+        ProgramTopOrganisationsTotal.objects.create(
+            program=self.program,
+            organisation=gone,
+            full_date=date(2026, 7, 31),
+            total_links_added=1000,
+            total_links_removed=0,
+        )
+
+        self.load(fixtures)
+
+        self.assertTrue(
+            ProgramTopOrganisationsTotal.objects.filter(pk=june.pk).exists()
+        )
+        july = ProgramTopOrganisationsTotal.objects.get(full_date=date(2026, 7, 31))
+        self.assertEqual(self.organisation, july.organisation)
+        self.assertEqual(5, july.total_links_added)
