@@ -176,7 +176,7 @@ class Command(BaseCommand):
             # loaddata supports gzipped fixtures and handles relationships properly
             call_command("loaddata", filename)
 
-    def upload_to_swift(self, local_filepath, container_name):
+    def upload_to_swift(self, local_filepath, container_name, overwrite=False):
         """
         Upload a file to Swift object storage, ensuring the container exists.
 
@@ -189,6 +189,9 @@ class Command(BaseCommand):
 
         container_name : str
             The Swift container to upload the file
+
+        overwrite : bool
+            Replace an object of the same name instead of skipping the upload
 
         Returns
         -------
@@ -214,7 +217,9 @@ class Command(BaseCommand):
             # Skip uploading the file if it already exists in Swift.
             object_name = os.path.basename(local_filepath)
             try:
-                if swift.file_exists(conn, container_name, object_name):
+                if not overwrite and swift.file_exists(
+                    conn, container_name, object_name
+                ):
                     logger.info(f"Skipping upload {object_name} - already uploaded")
                     return True
             except ClientException as e:
@@ -239,7 +244,7 @@ class Command(BaseCommand):
             logger.error(f"Failed to upload {local_filepath} to Swift: {e}")
             return False
 
-    def upload(self, filenames: List[str]):
+    def upload(self, filenames: List[str], overwrite=False):
         """
         Upload existing LinkEvent archives to Swift.
 
@@ -247,6 +252,9 @@ class Command(BaseCommand):
         ----------
         filenames : List[str]
             List of archive file paths to upload.
+
+        overwrite : bool
+            Replace archives already in Swift instead of skipping them.
 
         Returns
         -------
@@ -267,7 +275,7 @@ class Command(BaseCommand):
                 f"Uploading {filepath} to Swift container {SWIFT_CONTAINER_NAME}"
             )
 
-            if self.upload_to_swift(filepath, SWIFT_CONTAINER_NAME):
+            if self.upload_to_swift(filepath, SWIFT_CONTAINER_NAME, overwrite):
                 logger.info(f"Successfully uploaded {filename} to Swift.")
             else:
                 logger.error(f"Failed to upload {filename} to Swift.")
@@ -307,6 +315,11 @@ class Command(BaseCommand):
             action="store_true",
             help="If enabled, archives will only be stored in Swift and deleted from local storage after upload.",
         )
+        parser.add_argument(
+            "--overwrite",
+            action="store_true",
+            help="upload: replace archives that already exist in Swift instead of skipping them.",
+        )
 
     def _handle(self, *args, **options):
         action = options["action"][0]
@@ -319,6 +332,8 @@ class Command(BaseCommand):
         if action == "load":
             self.load(filenames=options["filenames"])
         if action == "upload":
-            self.upload(filenames=options["filenames"])
+            self.upload(
+                filenames=options["filenames"], overwrite=options["overwrite"]
+            )
 
         close_old_connections()
